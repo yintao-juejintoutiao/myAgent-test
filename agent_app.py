@@ -1,0 +1,247 @@
+"""LangGraph 原生 StateGraph 手写 ReAct 智能体：DeepSeek 大脑 + 本地知识库检索工具。
+
+与旧版 create_react_agent 黑盒封装的区别：
+- 状态、节点、路由、边全部由本文件显式定义；
+- 大模型节点与工具节点之间形成清晰的循环：agent -> tools -> agent；
+- 使用 MemorySaver 作为 checkpointer，支持多轮会话状态持久化；
+- 工具节点带重试机制，工具执行前加入人工审批中断（Human-in-the-loop）。
+"""
+
+from __future__ import annotations  # 启用延迟注解求值
+
+import time  # 导入 time，用于工具失败后的等待重试
+import os  # 导入 os，用于读取环境变量
+import sys  # 导入 sys，用于修正模块搜索路径
+from pathlib import Path  # 导入 Path，用于定位项目根目录
+from typing import Annotated, Literal, TypedDict  # 导入类型工具，用于定义图状态
+from uuid import uuid4  # 导入 uuid4，用于生成每次会话的唯一 ID
+
+from dotenv import load_dotenv  # 导入 dotenv，用于加载 .env
+
+BASE_DIR = Path(__file__).resolve().parent  # 项目根目录（本文件就在根目录）
+if str(BASE_DIR) not in sys.path:  # 避免重复插入
+    sys.path.insert(0, str(BASE_DIR))  # 让脚本从任意目录启动都能 import services 包
+
+load_dotenv(BASE_DIR / ".env")  # 显式指定 .env 路径，不依赖当前工作目录
+
+from langchain_core.messages import AnyMessage, ToolMessage  # noqa: E402  # 消息类型
+from langchain_core.tools import tool  # noqa: E402  # 导入工具装饰器
+from langchain_openai import ChatOpenAI  # noqa: E402  # 导入 DeepSeek 兼容的对话模型
+from langgraph.checkpoint.memory import MemorySaver  # noqa: E402  # 导入内存版 checkpointer
+from langgraph.graph import END, StateGraph  # noqa: E402  # 导入原生图构建 API
+from langgraph.graph.message import add_messages  # noqa: E402  # 消息列表累加器（reducer）
+
+from services.search_service import search_documents  # noqa: E402  # 导入检索服务
+
+
+# ---------------------------------------------------------------------------
+# 1. 定义图状态：只有 messages 一个字段
+# ---------------------------------------------------------------------------
+class AgentState(TypedDict):
+    """ReAct 图的唯一状态容器。
+
+    messages: Annotated[list[AnyMessage], add_messages]
+        - list[AnyMessage]：消息列表，可包含 HumanMessage / AIMessage / ToolMessage；
+        - add_messages：LangGraph 提供的 reducer，新消息会"追加"到旧列表末尾，
+          而不是覆盖整个列表。这样多轮对话和工具往返的消息才能完整保留。
+    """
+
+    messages: Annotated[list[AnyMessage], add_messages]
+
+
+# ---------------------------------------------------------------------------
+# 2. 定义工具：与旧版保持一致，仍是检索本地知识库
+# ---------------------------------------------------------------------------
+@tool  # 把函数包装成 LangChain 工具，供大模型按名称调用
+def search_knowledge_base(query: str) -> str:  # 检索本地知识库（架构文档 + 服务运行数据 + PDF 图表描述）
+    """用于查询本地知识库：微服务架构文档、生产环境系统（订单/库存等）的负责人与运行状态，以及 PDF 报告中的统计数据和图表描述（如 Q1-Q4 营收趋势）。"""  # 工具说明，模型据此决定是否调用
+    return search_documents(query)  # 调用检索服务，返回拼接好的资料文本
+
+
+tools = [search_knowledge_base]  # 注册工具列表
+tool_by_name = {item.name: item for item in tools}  # 工具名 -> 工具对象，便于 tools 节点按名查找
+
+
+# ---------------------------------------------------------------------------
+# 3. 初始化大模型，并提前绑定工具
+# ---------------------------------------------------------------------------
+llm = ChatOpenAI(  # 初始化 DeepSeek 大脑（兼容 OpenAI 接口）
+    model="deepseek-chat",  # 模型名称
+    temperature=0,  # 温度为 0，输出更确定
+    api_key=os.getenv("OPENAI_API_KEY"),  # 从 .env 读取密钥
+    base_url=os.getenv("OPENAI_API_BASE"),  # 从 .env 读取接口地址
+).bind_tools(tools)  # 关键：绑定工具后，模型才能在 AIMessage 中产出 tool_calls
+
+
+# ---------------------------------------------------------------------------
+# 4. 定义 agent 节点：调用模型，产出下一条消息
+# ---------------------------------------------------------------------------
+def call_model(state: AgentState) -> dict[str, list[AnyMessage]]:
+    """agent 节点：把当前完整消息历史交给模型，返回模型的新消息。
+
+    注意这里返回的是字典 {"messages": [response]}，
+    LangGraph 会用 add_messages reducer 把 response 追加到 state["messages"]，
+    而不是替换历史消息。
+    """
+    response = llm.invoke(state["messages"])  # 调用已绑定工具的模型
+    return {"messages": [response]}  # 新消息追加进状态
+
+
+# ---------------------------------------------------------------------------
+# 5. 定义 tools 节点：执行最后一条 AI 消息里的所有 tool_calls
+# ---------------------------------------------------------------------------
+def call_tools(state: AgentState) -> dict[str, list[ToolMessage]]:
+    """tools 节点：逐个执行工具调用，失败时最多重试 3 次。
+
+    执行逻辑：
+    - 取状态中的最后一条消息（一定是带 tool_calls 的 AIMessage）；
+    - 遍历每个 tool_call，按 name 找到对应工具；
+    - 调用 selected_tool.invoke(args)，成功则 break 跳出重试循环；
+    - 抛出异常则 time.sleep(1) 后重试；
+    - 3 次都失败时，把错误信息写入 ToolMessage 回传给模型，保证图不中断。
+    """
+    last_message = state["messages"][-1]  # 最后一条消息：带 tool_calls 的 AIMessage
+    results: list[ToolMessage] = []  # 存放本轮所有工具执行结果
+    max_retries = 3  # 每个工具调用最多尝试 3 次
+
+    for call in last_message.tool_calls:  # 遍历模型请求的工具调用
+        tool_name = call["name"]  # 工具名
+        args = call["args"]  # 工具参数（字典）
+        selected_tool = tool_by_name.get(tool_name)  # 按名查找工具
+
+        if selected_tool is None:  # 模型请求了不存在的工具
+            content = f"未知工具：{tool_name}"  # 返回明确错误，不抛异常
+        else:  # 工具存在：进入重试循环
+            content = ""  # 初始化工具返回文本
+            for attempt in range(max_retries):  # 最多重试 3 次
+                try:  # 尝试执行工具
+                    content = str(selected_tool.invoke(args))  # 调用工具并转成字符串
+                    break  # 执行成功，跳出重试循环
+                except Exception as exc:  # noqa: BLE001  # 捕获任何异常，转成重试或错误文本
+                    last_exc = exc  # 保存异常对象，供最后一次失败时拼接消息
+                    if attempt < max_retries - 1:  # 还没到最后一次尝试
+                        time.sleep(1)  # 等待 1 秒后重试
+                    else:  # 3 次都失败
+                        content = f"工具执行失败（已重试3次）：{last_exc}"  # 错误信息回传给模型
+
+        results.append(  # 生成工具消息
+            ToolMessage(  # ToolMessage 的 type 为 "tool"，主循环据此打印检索日志
+                content=content,  # 工具返回文本或失败信息
+                tool_call_id=call["id"],  # 与模型发起的 tool_call 一一对应
+            )  # 消息创建结束
+        )  # 加入结果列表
+
+    return {"messages": results}  # 所有 ToolMessage 追加进状态
+
+
+# ---------------------------------------------------------------------------
+# 6. 定义路由函数：决定 agent 节点执行完后去哪里
+# ---------------------------------------------------------------------------
+def should_continue(state: AgentState) -> Literal["tools", "__end__"]:
+    """条件边的路由函数：判断模型是否已经给出最终答案。
+
+    - 最后一条消息带 tool_calls：说明模型需要工具结果，路由到 "tools" 节点；
+    - 否则：说明模型已经给出纯文本回答，路由到 END 结束本轮。
+    """
+    last_message = state["messages"][-1]  # 取最新消息
+    if last_message.tool_calls:  # 有工具调用
+        return "tools"  # 去 tools 节点执行
+    return END  # 没有工具调用，结束
+
+
+# ---------------------------------------------------------------------------
+# 7. 构建并编译图
+# ---------------------------------------------------------------------------
+# 连接关系总览：
+#
+#   START -> agent -> (条件边 should_continue)
+#                       ├─ 有 tool_calls -> [中断等待人工审批] -> tools -> agent（普通边，ReAct 循环）
+#                       └─ 无 tool_calls -> END
+#
+# 说明：
+# - set_entry_point("agent")：每次流式调用都从 agent 节点开始；
+# - conditional_edges：agent 执行完后不是固定去某个节点，而是由 should_continue 动态决定；
+# - interrupt_before=["tools"]：在工具节点执行前暂停，等主循环询问用户是否批准；
+# - add_edge("tools", "agent")：工具执行结果写回状态后，重新回到 agent 继续推理；
+# - MemorySaver：以 thread_id 为键保存会话状态，中断后才能被 get_state / 恢复执行读到。
+builder = StateGraph(AgentState)  # 用自定义状态类实例化图构建器
+builder.add_node("agent", call_model)  # 添加模型节点
+builder.add_node("tools", call_tools)  # 添加工具节点
+builder.set_entry_point("agent")  # 设置入口：所有请求先过 agent
+builder.add_conditional_edges(  # 从 agent 出发添加条件边
+    "agent",  # 起点节点
+    should_continue,  # 路由函数
+    {"tools": "tools", END: END},  # 返回值到目标节点的映射
+)  # 条件边添加结束
+builder.add_edge("tools", "agent")  # 普通边：tools 执行完回到 agent，形成循环
+
+memory = MemorySaver()  # 内存版 checkpointer，按 thread_id 保存会话状态
+agent_executor = builder.compile(  # 编译图
+    checkpointer=memory,  # 保留原有 checkpointer，中断恢复依赖它
+    interrupt_before=["tools"],  # 在 tools 节点执行前中断，实现人工审批
+)  # 编译结束
+
+
+def _consume_stream(events) -> str:
+    """遍历 stream_mode="values" 产生的事件，打印日志并返回最终回答。
+
+    首次执行和人工批准后的恢复执行都调用这个函数，保证打印逻辑完全一致。
+    """
+    final_answer = ""  # 存放最终回答
+    for event in events:  # 遍历流式事件
+        latest_msg = event["messages"][-1]  # 取最新一条消息
+
+        if latest_msg.type == "ai" and latest_msg.tool_calls:  # 模型决定调用工具
+            print(f"\n[系统日志] 大模型决定调用工具 `{latest_msg.tool_calls[0]['name']}`")  # 打印工具名
+            print(f"   参数: {latest_msg.tool_calls[0]['args']}")  # 打印工具参数
+
+        elif latest_msg.type == "tool":  # 工具返回结果
+            print("[系统日志] 本地知识库检索完成，正在生成最终回答...")  # 打印检索完成提示
+
+        elif latest_msg.type == "ai" and latest_msg.content:  # 模型最终回答
+            final_answer = latest_msg.content  # 记录回答
+
+    return final_answer  # 返回本轮（或恢复后）的最终回答
+
+
+# ---------------------------------------------------------------------------
+# 8. 主循环：交互式流式打印 + 人工审批中断
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":  # 作为脚本直接运行时
+    print("智能体已启动！输入 'exit' 或 'quit' 退出。")  # 启动提示（不使用 emoji，避免 GBK 编码报错）
+    config = {"configurable": {"thread_id": f"cli_{uuid4().hex[:8]}"}}  # 每次启动生成独立会话 ID
+
+    while True:  # 交互主循环
+        user_input = input("\n用户: ").strip()  # 接收用户输入并去掉首尾空白
+        if not user_input:  # 输入为空
+            continue  # 重新输入
+        if user_input.lower() in {"exit", "quit"}:  # 退出命令
+            break  # 结束循环
+
+        print("DeepSeek 正在思考...")  # 思考提示
+        events = agent_executor.stream(  # 首次流式执行智能体
+            {"messages": [("user", user_input)]},  # 输入消息（add_messages 会转成 HumanMessage）
+            config=config,  # 会话配置，thread_id 决定使用哪份历史状态
+            stream_mode="values",  # 每次状态更新都推送完整状态
+        )  # 流式执行结束，可能停在 tools 节点之前
+        final_answer = _consume_stream(events)  # 打印首次执行的事件并收集回答
+
+        # 人工审批：检查当前状态是否停在中断点（next 非空说明还有节点待执行）
+        current_state = agent_executor.get_state(config)  # 从 checkpointer 读取当前状态
+        if current_state.next:  # 触发了 interrupt_before，等待批准
+            print("[需要人工审批] 大模型请求执行上述工具，是否批准？(Y/N)")  # 提示用户
+            approval = input("请输入: ").strip().lower()  # 读取审批结果并统一转小写
+
+            if approval == "y":  # 用户批准：从中断点恢复执行
+                resumed_events = agent_executor.stream(  # 传入 None 表示从当前状态继续
+                    None,  # 不提供新输入，沿用 checkpointer 中保存的状态
+                    config=config,  # 必须传同一个 config，才能找到对应 thread 的状态
+                    stream_mode="values",  # 保持与首次执行一致的流式模式
+                )  # 恢复执行结束
+                final_answer = _consume_stream(resumed_events)  # 打印恢复后的事件并更新最终回答
+            else:  # 用户输入 n 或其他内容：视为拒绝
+                final_answer = "【人工审批拒绝，已终止操作】"  # 设置拒绝提示为最终回答
+
+        print(f"\n助手: {final_answer}")  # 打印最终回答
+
+    print("已退出。")  # 退出提示

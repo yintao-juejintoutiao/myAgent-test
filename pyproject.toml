@@ -1,0 +1,31 @@
+[project]
+name = "weekend-agent"
+version = "0.1.0"
+description = "基于 LangChain / LangGraph 的智能体搭建项目"
+readme = "README.md"
+requires-python = ">=3.11"
+# 运行时依赖统一在 requirements.txt 中维护，避免两处配置漂移
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.9",
+    "mypy>=1.14",
+    "pytest>=8.3",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+exclude = ["venv", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[tool.mypy]
+python_version = "3.14"
+ignore_missing_imports = true
+files = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["app"]
