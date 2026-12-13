@@ -12,6 +12,7 @@ from __future__ import annotations  # 启用延迟注解求值
 import time  # 导入 time，用于工具失败后的等待重试
 import os  # 导入 os，用于读取环境变量
 import sys  # 导入 sys，用于修正模块搜索路径
+from dataclasses import dataclass  # 导入 dataclass，用于定义摘要缓存条目
 from pathlib import Path  # 导入 Path，用于定位项目根目录
 from typing import Annotated, Literal, TypedDict  # 导入类型工具，用于定义图状态
 from uuid import uuid4  # 导入 uuid4，用于生成每次会话的唯一 ID
@@ -24,7 +25,8 @@ if str(BASE_DIR) not in sys.path:  # 避免重复插入
 
 load_dotenv(BASE_DIR / ".env")  # 显式指定 .env 路径，不依赖当前工作目录
 
-from langchain_core.messages import AnyMessage, ToolMessage  # noqa: E402  # 消息类型
+from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage, ToolMessage  # noqa: E402  # 消息类型
+from langchain_core.runnables import RunnableConfig  # noqa: E402  # 节点函数读取 thread_id 用
 from langchain_core.tools import tool  # noqa: E402  # 导入工具装饰器
 from langchain_openai import ChatOpenAI  # noqa: E402  # 导入 DeepSeek 兼容的对话模型
 from langgraph.checkpoint.memory import MemorySaver  # noqa: E402  # 导入内存版 checkpointer
@@ -81,27 +83,178 @@ llm = ChatOpenAI(  # 初始化 DeepSeek 大脑（兼容 OpenAI 接口）
     base_url=os.getenv("OPENAI_API_BASE"),  # 从 .env 读取接口地址
 ).bind_tools(tools)  # 关键：绑定全部工具后，模型才能产出对应 tool_calls
 
+# 摘要专用模型：不绑定工具，避免摘要阶段误触发 tool_calls
+summary_llm = ChatOpenAI(
+    model=os.getenv("SUMMARY_MODEL", "deepseek-chat"),  # 默认复用 deepseek-chat
+    temperature=0,  # 摘要要求稳定、确定
+    api_key=os.getenv("OPENAI_API_KEY"),  # 与主线程共用密钥
+    base_url=os.getenv("OPENAI_API_BASE"),  # 与主线程共用接口地址
+)
+
+# ---------------------------------------------------------------------------
+# 3.5 上下文压缩与摘要缓存
+# ---------------------------------------------------------------------------
+SUMMARY_PROMPT = "请提取以下对话的核心事实、用户偏好和已达成的结论，压缩成 500 字以内的摘要。"  # 摘要指令
+SUMMARY_MAX_CHARS = 500  # 摘要最大字符数，作为模型输出的兜底截断
+RECENT_ROUNDS = 5  # 最近保留 5 轮完整原话
+RECENT_MESSAGE_COUNT = RECENT_ROUNDS * 2  # 一轮 = 用户 + 助手，共 10 条
+COMPRESS_THRESHOLD = 20  # 消息数超过 20（约 10 轮）才触发压缩
+
+
+@dataclass(frozen=True)
+class SummaryCacheEntry:
+    """单个 thread_id 的摘要缓存条目。"""
+
+    summary: str  # 已生成的摘要文本
+    covered_count: int  # 该摘要覆盖了多少条早期 Human/AI 消息
+    last_id: str  # 最后一条被覆盖消息的 id，用于判断历史是否被改写
+
+
+_summary_cache: dict[str, SummaryCacheEntry] = {}  # 进程内缓存，按 thread_id 隔离
+
+
+def _message_text(message: AnyMessage) -> str:
+    """把一条消息转成摘要模型可读的纯文本。"""
+    role = "用户" if message.type == "human" else "助手" if message.type == "ai" else message.type
+    return f"{role}: {message.content}"  # content 在本项目里均为字符串
+
+
+def compress_history(messages: list[AnyMessage]) -> str:
+    """接收早期消息列表，调用轻量模型生成 500 字以内摘要。
+
+    工程细节：早期 ToolMessage 一律丢弃，只保留 HumanMessage 与 AIMessage 参与摘要，
+    避免工具返回的超长文本浪费 Token。
+    """
+    candidates = [message for message in messages if message.type in ("human", "ai")]  # 过滤工具消息
+    if not candidates:  # 没有可摘要内容
+        return ""  # 直接返回空摘要
+
+    text = "\n".join(_message_text(message) for message in candidates)  # 拼接可读文本
+    response = summary_llm.invoke([  # 调用轻量模型
+        SystemMessage(content=SUMMARY_PROMPT),  # 摘要指令
+        HumanMessage(content=text),  # 待压缩对话
+    ])  # 调用结束
+    return str(response.content).strip()[:SUMMARY_MAX_CHARS]  # 兜底截断到 500 字
+
+
+def get_or_build_summary(thread_id: str, early_messages: list[AnyMessage]) -> str:
+    """按 thread_id 缓存摘要；只有早期消息增加时才做增量摘要。"""
+    candidates = [message for message in early_messages if message.type in ("human", "ai")]  # 再次过滤工具消息
+    if not candidates:  # 早期没有可摘要内容
+        return ""  # 返回空
+
+    ids = [str(getattr(message, "id", "") or "") for message in candidates]  # 消息 id 列表
+    cached = _summary_cache.get(thread_id)  # 读取缓存
+
+    if cached and len(candidates) == cached.covered_count and ids[-1] == cached.last_id:
+        return cached.summary  # 早期消息没增加，直接复用缓存，不再调用模型
+
+    if cached and len(candidates) > cached.covered_count and ids[cached.covered_count - 1] == cached.last_id:
+        new_messages = candidates[cached.covered_count:]  # 只取新增部分，做增量摘要
+        text = "\n".join(_message_text(message) for message in new_messages)  # 增量文本
+        response = summary_llm.invoke([  # 增量摘要：旧摘要 + 新增对话一起交给模型
+            SystemMessage(
+                content=(
+                    f"{SUMMARY_PROMPT}\n\n"
+                    f"已有摘要（请在此基础上合并，不要重复）：\n{cached.summary}\n\n"
+                    "新增对话："
+                )
+            ),  # 指令 + 旧摘要
+            HumanMessage(content=text),  # 新增对话
+        ])  # 调用结束
+        summary = str(response.content).strip()[:SUMMARY_MAX_CHARS]  # 兜底截断
+    else:
+        summary = compress_history(candidates)  # 无缓存或历史被改写：全量重算
+
+    _summary_cache[thread_id] = SummaryCacheEntry(  # 写入/更新缓存
+        summary=summary,  # 新摘要
+        covered_count=len(candidates),  # 覆盖条数
+        last_id=ids[-1],  # 最后一条消息 id
+    )  # 写入结束
+    return summary  # 返回摘要
+
+
+def _thread_id_from_config(config: RunnableConfig | None) -> str:
+    """从 LangGraph 节点配置中取出 thread_id，作为摘要缓存键。"""
+    if not config:  # 防御：某些调用可能没有 config
+        return "default"  # 使用默认缓存键
+    return str(config.get("configurable", {}).get("thread_id") or "default")  # 返回 thread_id
+
+
+def build_prompt_messages(state: AgentState, config: RunnableConfig | None) -> list[AnyMessage]:
+    """在 call_model 前拦截状态，拼装最终发给模型的消息列表。
+
+    最终结构：[早期历史摘要] + [最近 5 轮原话] + [当前提问/当前待续消息]。
+    关键点：这里只组装临时 prompt，不改写 state["messages"]；
+    因此 LangGraph checkpointer 和 /api/sessions/{id}/messages 仍保留全量真实历史。
+    """
+    messages = state["messages"]  # 完整历史
+    if len(messages) <= COMPRESS_THRESHOLD:  # 未超过阈值
+        return messages  # 原样交给模型，不做压缩
+
+    early_messages = messages[:-(RECENT_MESSAGE_COUNT + 1)]  # 更早历史：参与摘要
+    recent_messages = messages[-(RECENT_MESSAGE_COUNT + 1):-1]  # 最近 5 轮：原话保留
+    current_message = messages[-1]  # 当前提问或审批恢复后的最新消息
+
+    thread_id = _thread_id_from_config(config)  # 缓存键
+    summary = get_or_build_summary(thread_id, early_messages)  # 获取/生成摘要
+
+    prompt: list[AnyMessage] = []  # 最终 prompt
+    if summary:  # 摘要非空才插入
+        prompt.append(  # 摘要放在最近 5 轮之前
+            SystemMessage(content=f"[早期历史摘要（{SUMMARY_MAX_CHARS}字以内）]\n{summary}")
+        )  # 插入结束
+    prompt.extend(recent_messages)  # 最近 5 轮完整原话
+    prompt.append(current_message)  # 当前提问放在最后
+    return prompt  # 返回拼装结果
+
 
 # ---------------------------------------------------------------------------
 # 4. 定义 agent 节点：调用模型，产出下一条消息
 # ---------------------------------------------------------------------------
-def call_model(state: AgentState) -> dict[str, list[AnyMessage]]:
-    """agent 节点：把当前完整消息历史交给模型，返回模型的新消息。"""
-    response = llm.invoke(state["messages"])  # 调用已绑定工具的模型
-    return {"messages": [response]}  # 新消息追加进状态
+def call_model(state: AgentState, config: RunnableConfig) -> dict[str, list[AnyMessage]]:
+    """agent 节点：先做上下文压缩拦截，再调用模型，返回模型的新消息。"""
+    prompt_messages = build_prompt_messages(state, config)  # 拦截并压缩历史
+    response = llm.invoke(prompt_messages)  # 调用已绑定工具的模型
+    return {"messages": [response]}  # 新消息追加进状态（状态本身仍是全量历史）
 
 
 # ---------------------------------------------------------------------------
 # 5. 定义通用工具执行器 + 两个工具节点
 # ---------------------------------------------------------------------------
+APPROVAL_REJECTED = "【人工审批拒绝，已终止操作】"  # 审批拒绝标记，写入 ToolMessage 防止被恢复执行
+
+
+def _latest_tool_call_message(state: AgentState) -> AnyMessage | None:
+    """从后往前找最近一条带 tool_calls 的 AIMessage。
+
+    不能简单取 messages[-1]：拒绝审批后会先写入一条 ToolMessage，
+    此时最后一条消息不是 AIMessage，直接取 [-1] 会导致 AttributeError。
+    """
+    for message in reversed(state["messages"]):  # 倒序查找
+        if getattr(message, "tool_calls", None):  # 找到带工具调用的消息
+            return message  # 返回该消息
+    return None  # 没有待处理工具调用
+
+
 def _execute_tool_calls(state: AgentState, allowed_tool_names: set[str] | None = None) -> dict[str, list[ToolMessage]]:
     """通用工具执行器：遍历 tool_calls，执行工具并生成 ToolMessage。
 
     - allowed_tool_names：允许执行的工具名集合；None 表示执行本批次全部调用；
     - 每次执行最多重试 3 次，失败后等待 1 秒；
-    - 3 次都失败时返回明确的错误文本，保证图不中断。
+    - 3 次都失败时返回明确的错误文本；
+    - 若 state 中已存在审批拒绝标记，则跳过真实工具执行，直接返回拒绝消息。
     """
-    last_message = state["messages"][-1]  # 最后一条消息：带 tool_calls 的 AIMessage
+    last_message = _latest_tool_call_message(state)  # 最近一条带 tool_calls 的 AIMessage
+    if last_message is None:  # 没有待处理工具调用
+        return {"messages": []}  # 直接返回空更新
+
+    rejected_ids = {  # 已经被人工拒绝的 tool_call_id 集合
+        message.tool_call_id  # 工具调用 ID
+        for message in state["messages"]  # 遍历全部消息
+        if getattr(message, "type", None) == "tool" and message.content == APPROVAL_REJECTED  # 拒绝标记
+    }  # 集合推导结束
+
     results: list[ToolMessage] = []  # 存放本轮所有工具执行结果
     max_retries = 3  # 每个工具调用最多尝试 3 次
 
@@ -109,6 +262,12 @@ def _execute_tool_calls(state: AgentState, allowed_tool_names: set[str] | None =
         tool_name = call["name"]  # 工具名
         if allowed_tool_names is not None and tool_name not in allowed_tool_names:  # 不在本节点执行范围
             continue  # 跳过，交给对应节点处理
+
+        if call["id"] in rejected_ids:  # 该调用已被人工拒绝
+            results.append(  # 返回拒绝消息，不执行真实工具
+                ToolMessage(content=APPROVAL_REJECTED, tool_call_id=call["id"])  # 复用同一 tool_call_id
+            )  # 加入结果
+            continue  # 跳过执行
 
         args = call["args"]  # 工具参数（字典）
         selected_tool = tool_by_name.get(tool_name)  # 按名查找工具
@@ -164,7 +323,9 @@ def should_continue(state: AgentState) -> Literal["safe_tools", "dangerous_tools
     - tool_calls 中含高危工具：去 dangerous_tools（会被 interrupt_before 拦住等待审批）；
     - 其他情况：去 safe_tools，一路绿灯直接执行。
     """
-    last_message = state["messages"][-1]  # 取最新消息
+    last_message = _latest_tool_call_message(state)  # 找最近一条带 tool_calls 的 AIMessage
+    if last_message is None:  # 没有待处理工具调用（例如刚写入 ToolMessage）
+        return END  # 直接结束，避免把 ToolMessage 当成 AIMessage 读取
     tool_calls = last_message.tool_calls  # 本轮模型请求的工具调用
     if not tool_calls:  # 没有工具调用
         return END  # 结束本轮
